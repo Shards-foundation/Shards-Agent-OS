@@ -35,7 +35,7 @@ def _ss(*args):
     ).stdout
 
 
-def _openssl(*args):
+def openssl(*args):
     return subprocess.run(
         ["openssl", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
     ).stdout
@@ -170,7 +170,7 @@ def preflight():
         meta = ETC.lstat()
         need(stat.S_ISDIR(meta.st_mode) and meta.st_uid == 0 and stat.S_IMODE(meta.st_mode) == 0o755,
              "Unexpected TLS configuration directory")
-    der = _openssl("x509", "-in", ROOT_CA, "-outform", "DER")
+    der = openssl("x509", "-in", ROOT_CA, "-outform", "DER")
     need(hashlib.sha256(der).hexdigest() == ROOT_DIGEST, "Unexpected Origin ECC CA pin")
     print("Preflight passed. Application ports closed. apache2-bin " +
           ("present." if Path("/usr/sbin/apache2").exists() else "required before install."))
@@ -186,36 +186,36 @@ def make_csr():
         need(not any(ETC.iterdir()), "TLS directory already contains files but has no key")
         # OpenSSL writes the private key directly to a private file on Oracle.
         with tempfile.NamedTemporaryFile(dir=ETC) as tmp:
-            _openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", tmp.name)
+            openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", tmp.name)
             os.fsync(tmp.fileno())
             os.link(tmp.name, key)
     regular(key, 0o600)
     if not os.path.lexists(csr):
-        publish(csr, _openssl(
+        publish(csr, openssl(
             "req", "-new", "-sha256", "-key", key, "-subj", "/CN=" + NAME,
             "-addext", "subjectAltName=DNS:" + NAME,
         ), 0o644)
     regular(csr, 0o644)
-    _openssl("req", "-in", csr, "-noout", "-verify")
-    description = _openssl("req", "-in", csr, "-text", "-noout").decode()
+    openssl("req", "-in", csr, "-noout", "-verify")
+    description = openssl("req", "-in", csr, "-text", "-noout").decode()
     need(re.search(r"X509v3 Subject Alternative Name:\s*\n\s*DNS:" + re.escape(NAME) + r"\s*\n", description),
          "CSR has an unexpected SAN")
-    need(_openssl("req", "-in", csr, "-pubkey", "-noout") == _openssl("pkey", "-in", key, "-pubout"),
+    need(openssl("req", "-in", csr, "-pubkey", "-noout") == openssl("pkey", "-in", key, "-pubout"),
          "CSR and host key differ")
     # Serialize just the validated public CSR, even if an input file has trailing data.
-    print(_openssl("req", "-in", csr, "-outform", "PEM").decode().strip())
+    print(openssl("req", "-in", csr, "-outform", "PEM").decode().strip())
 
 
 def validate_cert(path):
     regular(ETC / "tls.key", 0o600)
-    _openssl(
+    openssl(
         "verify", "-no-CApath", "-no-CAstore", "-CAfile", ROOT_CA,
         "-purpose", "sslserver", "-verify_hostname", NAME, path,
     )
-    san = _openssl("x509", "-in", path, "-noout", "-ext", "subjectAltName").decode().splitlines()
+    san = openssl("x509", "-in", path, "-noout", "-ext", "subjectAltName").decode().splitlines()
     need(len(san) == 2 and san[1].strip() == "DNS:" + NAME, "Certificate requires exactly the private DNS SAN")
-    need(_openssl("x509", "-in", path, "-pubkey", "-noout") ==
-         _openssl("pkey", "-in", ETC / "tls.key", "-pubout"), "Certificate does not match Oracle key")
+    need(openssl("x509", "-in", path, "-pubkey", "-noout") ==
+         openssl("pkey", "-in", ETC / "tls.key", "-pubout"), "Certificate does not match Oracle key")
 
 
 def import_leaf():

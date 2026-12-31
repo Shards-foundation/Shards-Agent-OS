@@ -104,11 +104,11 @@ def run(systemd):
             tls.make_csr()
         key = tls.ETC / "tls.key"
         leaf = tls.ETC / "leaf.pem"
-        tls.output("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+        tls.openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
                    "-keyout", cakey, "-out", ca, "-days", "1", "-subj", "/CN=Ephemeral TLS test CA")
         extensions = root / "extensions"
         extensions.write_text("subjectAltName=DNS:" + tls.NAME + "\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n")
-        tls.output("openssl", "x509", "-req", "-in", tls.ETC / "origin.csr", "-CA", ca, "-CAkey", cakey,
+        tls.openssl("x509", "-req", "-in", tls.ETC / "origin.csr", "-CA", ca, "-CAkey", cakey,
                    "-CAcreateserial", "-out", leaf, "-days", "1", "-extfile", extensions)
         leaf.chmod(0o644)
         tls.validate_cert(leaf)
