@@ -776,3 +776,13 @@ class KernelJobLifecycleTests(LoopTestCase):
             self.ws.db_path, turn_id=turn["turn_id"], actor=ACTOR,
         )
         self.assertEqual(report["verdict"], "JOB_MISSING")
+
+    def test_an_unreadable_job_state_keeps_the_link_visible(self):
+        authority, provider = self._authority_and_provider()
+        self._occupy_capacity()
+        with patch.object(agent_loop, "_job_state", side_effect=RuntimeError("db")):
+            turn = self._turn(provider, authority)
+        self.assertEqual(turn["status"], "UNKNOWN")
+        self.assertIsNotNone(turn["job_id"])
+        result = [r for r in turn["receipts"] if r["kind"] == "tool.result"][0]
+        self.assertEqual(result["payload"]["error"], "DISPATCH_JOB_STATE_UNREADABLE")

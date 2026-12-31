@@ -234,7 +234,13 @@ def _kernel_dispatch(db_path: str, *, turn_id: str, spec: agent_tools.ToolSpec,
         }
     # The claim was refused, or another worker won the race. Report the job's
     # real durable state rather than guessing that it is still queued.
-    status, halted = _job_state(db_path, job_id)
+    try:
+        status, halted = _job_state(db_path, job_id)
+    except Exception:
+        # Keep the job id visible: the job may still be PENDING and must be
+        # reconciled by an operator rather than silently detached from the turn.
+        return {"job_id": job_id, "status": "UNKNOWN", "decision": None,
+                "result": None, "error": "DISPATCH_JOB_STATE_UNREADABLE"}
     if status is None:
         return {"job_id": job_id, "status": "UNKNOWN", "decision": None,
                 "result": None, "error": "DISPATCH_JOB_MISSING"}
