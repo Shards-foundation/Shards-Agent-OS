@@ -39,6 +39,25 @@ python -m shards_kernel demo --json
 
 CI also runs an ephemeral signed real-process local operator + MCP call + replay refusal check. That CI test is evidence for the local reference path, **not** production deployment readiness.
 
+**Kernel pin reconciliation.** Shards-Kernel 0.1.4 is published, but this release
+keeps the 0.1.3 pin. 0.1.4 hardens legacy v1 HMAC key handling (an empty key is
+now always refused) and adds dashboard/doctor/TUI tooling. This runtime uses
+only v2 Ed25519 permits through the unchanged `mcp-call` path, and the deployed
+operator, host bootstrap, commissioning script and CI trust anchor all assert
+0.1.3. The same suite also passes against 0.1.4 locally, so the pin is
+conservative rather than incompatible; moving it is a separate, coordinated
+trust-anchor change.
+
+## Hosted Qwen inference
+
+A turn makes at most two model calls - the answer and, only if the answer is
+not protocol JSON, one formatting-only repair - inside one cumulative 60 s
+model deadline. A repaired reply may not request a tool; a tool request in a
+repair fails the turn before the allowlist or authority is consulted.
+
+See [Hugging Face inference acceptance](docs/HUGGING_FACE_INFERENCE.md) for the
+OpenAI-compatible adapter configuration and offline tests.
+
 ## Run one authorised job
 
 An **independent operator** must provision the signed v2 operator, agent-scoped token and one-use permit as specified in the [Shards-Kernel agent quickstart](https://github.com/Shards-foundation/Shards-kernel/blob/main/docs/AGENT_QUICKSTART.md). The OS runtime must not receive operator API keys, signing keys or permission to issue permits.

@@ -51,12 +51,16 @@ def _validate_job(tool: str, arguments: dict, port: int, permit_file: str) -> No
 def enqueue(
     db_path: str | os.PathLike[str], *, run_at_ms: int, port: int, tool: str,
     arguments: dict, permit_file: str, now_ms: int | None = None,
+    job_id: str | None = None,
 ) -> str:
     _validate_job(tool, arguments, port, permit_file)
     if type(run_at_ms) is not int or run_at_ms < 0:
         raise ValueError("run_at_ms must be a non-negative integer")
+    if job_id is None:
+        job_id = uuid.uuid4().hex
+    elif type(job_id) is not str or re.fullmatch(r"[0-9a-f]{32}", job_id) is None:
+        raise ValueError("job_id must be 32 lowercase hex characters")
     now = int(time.time() * 1000) if now_ms is None else now_ms
-    job_id = uuid.uuid4().hex
     with _connect(db_path) as conn:
         conn.execute(
             """INSERT INTO jobs (job_id, run_at_ms, port, tool, arguments_json,
@@ -156,6 +160,16 @@ def _reject_json_constant(_value: str) -> None:
     raise ValueError('Non-finite JSON constant')
 
 
+def _matches_result(tool: str, arguments: dict, result: object) -> bool:
+    """Exact-call result check for the reference kernel tools."""
+    if tool == "echo":
+        return type(result) is str and result == arguments["text"]
+    if tool == "add":
+        return (type(result) in (int, float) and math.isfinite(result)
+                and result == arguments["a"] + arguments["b"])
+    return True
+
+
 def _result_state(job: Job, returncode: int, stdout: str) -> tuple[str, dict]:
     if len(stdout.encode("utf-8")) > 65536:
         return "UNKNOWN", {"error": "Oversized or unverified kernel receipt"}
@@ -173,23 +187,60 @@ def _result_state(job: Job, returncode: int, stdout: str) -> tuple[str, dict]:
         result = receipt.get("result")
         if not isinstance(request_id, str) or re.fullmatch(r"mcp-relay-[0-9a-f]{32}", request_id) is None:
             return "UNKNOWN", {"error": "Uncorrelated ALLOW receipt"}
-        if job.tool == "echo":
-            if type(result) is not str or result != job.arguments['text']:
-                return "UNKNOWN", {"error": "Invalid or mismatched echo result"}
-        if job.tool == "add":
-            if (type(result) not in (int, float) or not math.isfinite(result)
-                    or result != job.arguments['a'] + job.arguments['b']):
-                return "UNKNOWN", {"error": "Invalid or mismatched add result"}
+        if job.tool == "echo" and not _matches_result(job.tool, job.arguments, result):
+            return "UNKNOWN", {"error": "Invalid or mismatched echo result"}
+        if job.tool == "add" and not _matches_result(job.tool, job.arguments, result):
+            return "UNKNOWN", {"error": "Invalid or mismatched add result"}
         return "SUCCEEDED", {"decision": "ALLOW", "request_id": request_id, "result": result}
     return "UNKNOWN", {"error": "Unverified execution outcome"}
+
+
+def persisted_receipt(db_path: str | os.PathLike[str], *, job_id: str) -> dict | None:
+    """Return a verified receipt for one terminal job, or ``None``.
+
+    A targeted claim can lose to another worker. The originating turn may
+    report a terminal outcome only from a well-formed receipt whose decision
+    and exact result match the durable job. A missing, malformed or mismatched
+    receipt returns ``None`` so the caller stays UNKNOWN.
+    """
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT status, tool, arguments_json, result_json FROM jobs WHERE job_id=?",
+            (job_id,),
+        ).fetchone()
+    if row is None or row["result_json"] is None:
+        return None
+    try:
+        receipt = json.loads(row["result_json"], object_pairs_hook=_unique_json_pairs,
+                             parse_constant=_reject_json_constant)
+        arguments = json.loads(row["arguments_json"])
+        if type(receipt) is not dict or type(arguments) is not dict:
+            return None
+    except (ValueError, TypeError):
+        return None
+    if row["status"] == "SUCCEEDED":
+        request_id = receipt.get("request_id")
+        result = receipt.get("result")
+        if receipt.get("decision") != "ALLOW":
+            return None
+        if not isinstance(request_id, str) or re.fullmatch(r"mcp-relay-[0-9a-f]{32}", request_id) is None:
+            return None
+        if not _matches_result(row["tool"], arguments, result):
+            return None
+        return {"decision": "ALLOW", "request_id": request_id, "result": result}
+    if row["status"] == "DENIED":
+        if receipt.get("decision") != "DENY":
+            return None
+        return {"decision": "DENY"}
+    return None
 
 
 def run_once(
     db_path: str | os.PathLike[str], *, now_ms: int | None = None, timeout_s: float = 30.0,
     runner: Callable[[Job, float], tuple[int, str]] = _invoke_kernel,
-    max_running: int = 1,
+    max_running: int = 1, job_id: str | None = None,
 ) -> dict | None:
-    """Atomically claim one due job; never auto-retry RUNNING/UNKNOWN jobs.
+    """Atomically claim the requested due job (or the oldest due job); never auto-retry RUNNING/UNKNOWN jobs.
 
     If this process crashes after claim, RUNNING remains visible for manual
     reconciliation. A timeout does not prove the operator stopped executing.
@@ -216,10 +267,17 @@ def run_once(
         if running >= max_running:
             conn.commit()
             return None
-        row = conn.execute(
-            "SELECT * FROM jobs WHERE status='PENDING' AND run_at_ms <= ? ORDER BY run_at_ms, job_id LIMIT 1",
-            (now,),
-        ).fetchone()
+        if job_id is None:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE status='PENDING' AND run_at_ms <= ? "
+                "ORDER BY run_at_ms, job_id LIMIT 1",
+                (now,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE status='PENDING' AND run_at_ms <= ? AND job_id = ?",
+                (now, job_id),
+            ).fetchone()
         if row is None:
             conn.commit()
             return None
