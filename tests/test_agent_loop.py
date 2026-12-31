@@ -786,3 +786,96 @@ class KernelJobLifecycleTests(LoopTestCase):
         self.assertIsNotNone(turn["job_id"])
         result = [r for r in turn["receipts"] if r["kind"] == "tool.result"][0]
         self.assertEqual(result["payload"]["error"], "DISPATCH_JOB_STATE_UNREADABLE")
+
+
+class ConcurrentCompletionTests(LoopTestCase):
+    """A job completed by another worker must be verified, never assumed."""
+
+    def _authority_and_provider(self, text: str = "hi"):
+        permit = str(self.ws.root / "permit.json")
+        with open(permit, "w") as stream:
+            json.dump({"placeholder": True}, stream)
+        authority = self.ws.authority(bundles={
+            arguments_digest("kernel.echo", {"text": text}):
+                self.ws.bundle(tool="kernel.echo", arguments={"text": text},
+                               permit_file=permit),
+        })
+        provider = ScriptedProvider(decision("echoing", "kernel.echo", {"text": text}))
+        return authority, provider
+
+    def _complete_elsewhere(self, status: str, result_json: str | None):
+        """Persist another worker's terminal receipt, then lose the claim."""
+        def run_once(db_path, *, job_id, now_ms, timeout_s):
+            with agent_state._connect(db_path) as conn:
+                conn.execute(
+                    "UPDATE jobs SET status=?, result_json=?, finished_at_ms=? "
+                    "WHERE job_id=?",
+                    (status, result_json, 1, job_id),
+                )
+            return None
+        return run_once
+
+    def _run_concurrent(self, status: str, result_json: str | None) -> dict:
+        from shards_agent_os import scheduler
+
+        authority, provider = self._authority_and_provider()
+        with patch.object(scheduler, "run_once",
+                          side_effect=self._complete_elsewhere(status, result_json)):
+            return self._turn(provider, authority)
+
+    @staticmethod
+    def _tool_result(turn: dict) -> dict:
+        return [r for r in turn["receipts"] if r["kind"] == "tool.result"][0]["payload"]
+
+    def test_a_valid_receipt_from_another_worker_is_reported_with_its_result(self):
+        receipt = json.dumps({
+            "decision": "ALLOW",
+            "request_id": "mcp-relay-" + "a" * 32,
+            "result": "hi",
+        })
+        turn = self._run_concurrent("SUCCEEDED", receipt)
+        self.assertEqual(turn["status"], "SUCCEEDED")
+        self.assertIn("'hi'", turn["reply"])
+        payload = self._tool_result(turn)
+        self.assertEqual(payload["decision"], "ALLOW")
+        self.assertEqual(payload["result"], "hi")
+
+    def test_a_denial_from_another_worker_is_not_a_success(self):
+        turn = self._run_concurrent("DENIED", json.dumps({"decision": "DENY"}))
+        self.assertEqual(turn["status"], "DENIED")
+        self.assertEqual(turn["tool_status"], "DENIED")
+        payload = self._tool_result(turn)
+        self.assertEqual(payload["decision"], "DENY")
+        self.assertIsNone(payload["result"])
+
+    def test_a_success_without_a_persisted_receipt_is_unknown(self):
+        turn = self._run_concurrent("SUCCEEDED", None)
+        self.assertEqual(turn["status"], "UNKNOWN")
+        self.assertEqual(turn["tool_status"], "UNKNOWN")
+        self.assertIsNotNone(turn["job_id"])
+        self.assertNotIn("returned None", turn["reply"] or "")
+        self.assertEqual(self._tool_result(turn)["error"], "DISPATCH_RECEIPT_UNVERIFIED")
+
+    def test_a_success_with_an_invalid_receipt_is_unknown(self):
+        turn = self._run_concurrent("SUCCEEDED", json.dumps({
+            "decision": "ALLOW", "request_id": "forged", "result": "hi",
+        }))
+        self.assertEqual(turn["status"], "UNKNOWN")
+        self.assertIsNotNone(turn["job_id"])
+        self.assertEqual(self._tool_result(turn)["error"], "DISPATCH_RECEIPT_UNVERIFIED")
+
+    def test_a_success_with_a_mismatched_result_is_unknown(self):
+        turn = self._run_concurrent("SUCCEEDED", json.dumps({
+            "decision": "ALLOW",
+            "request_id": "mcp-relay-" + "a" * 32,
+            "result": "not hi",
+        }))
+        self.assertEqual(turn["status"], "UNKNOWN")
+        self.assertIsNotNone(turn["job_id"])
+        self.assertEqual(self._tool_result(turn)["error"], "DISPATCH_RECEIPT_UNVERIFIED")
+
+    def test_a_denial_without_a_receipt_is_unknown(self):
+        turn = self._run_concurrent("DENIED", None)
+        self.assertEqual(turn["status"], "UNKNOWN")
+        self.assertIsNotNone(turn["job_id"])
+        self.assertEqual(self._tool_result(turn)["error"], "DISPATCH_RECEIPT_UNVERIFIED")

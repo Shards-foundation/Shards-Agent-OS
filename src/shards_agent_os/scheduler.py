@@ -160,6 +160,16 @@ def _reject_json_constant(_value: str) -> None:
     raise ValueError('Non-finite JSON constant')
 
 
+def _matches_result(tool: str, arguments: dict, result: object) -> bool:
+    """Exact-call result check for the reference kernel tools."""
+    if tool == "echo":
+        return type(result) is str and result == arguments["text"]
+    if tool == "add":
+        return (type(result) in (int, float) and math.isfinite(result)
+                and result == arguments["a"] + arguments["b"])
+    return True
+
+
 def _result_state(job: Job, returncode: int, stdout: str) -> tuple[str, dict]:
     if len(stdout.encode("utf-8")) > 65536:
         return "UNKNOWN", {"error": "Oversized or unverified kernel receipt"}
@@ -177,15 +187,52 @@ def _result_state(job: Job, returncode: int, stdout: str) -> tuple[str, dict]:
         result = receipt.get("result")
         if not isinstance(request_id, str) or re.fullmatch(r"mcp-relay-[0-9a-f]{32}", request_id) is None:
             return "UNKNOWN", {"error": "Uncorrelated ALLOW receipt"}
-        if job.tool == "echo":
-            if type(result) is not str or result != job.arguments['text']:
-                return "UNKNOWN", {"error": "Invalid or mismatched echo result"}
-        if job.tool == "add":
-            if (type(result) not in (int, float) or not math.isfinite(result)
-                    or result != job.arguments['a'] + job.arguments['b']):
-                return "UNKNOWN", {"error": "Invalid or mismatched add result"}
+        if job.tool == "echo" and not _matches_result(job.tool, job.arguments, result):
+            return "UNKNOWN", {"error": "Invalid or mismatched echo result"}
+        if job.tool == "add" and not _matches_result(job.tool, job.arguments, result):
+            return "UNKNOWN", {"error": "Invalid or mismatched add result"}
         return "SUCCEEDED", {"decision": "ALLOW", "request_id": request_id, "result": result}
     return "UNKNOWN", {"error": "Unverified execution outcome"}
+
+
+def persisted_receipt(db_path: str | os.PathLike[str], *, job_id: str) -> dict | None:
+    """Return a verified receipt for one terminal job, or ``None``.
+
+    A targeted claim can lose to another worker. The originating turn may
+    report a terminal outcome only from a well-formed receipt whose decision
+    and exact result match the durable job. A missing, malformed or mismatched
+    receipt returns ``None`` so the caller stays UNKNOWN.
+    """
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT status, tool, arguments_json, result_json FROM jobs WHERE job_id=?",
+            (job_id,),
+        ).fetchone()
+    if row is None or row["result_json"] is None:
+        return None
+    try:
+        receipt = json.loads(row["result_json"], object_pairs_hook=_unique_json_pairs,
+                             parse_constant=_reject_json_constant)
+        arguments = json.loads(row["arguments_json"])
+        if type(receipt) is not dict or type(arguments) is not dict:
+            return None
+    except (ValueError, TypeError):
+        return None
+    if row["status"] == "SUCCEEDED":
+        request_id = receipt.get("request_id")
+        result = receipt.get("result")
+        if receipt.get("decision") != "ALLOW":
+            return None
+        if not isinstance(request_id, str) or re.fullmatch(r"mcp-relay-[0-9a-f]{32}", request_id) is None:
+            return None
+        if not _matches_result(row["tool"], arguments, result):
+            return None
+        return {"decision": "ALLOW", "request_id": request_id, "result": result}
+    if row["status"] == "DENIED":
+        if receipt.get("decision") != "DENY":
+            return None
+        return {"decision": "DENY"}
+    return None
 
 
 def run_once(

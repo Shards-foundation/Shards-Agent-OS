@@ -191,7 +191,7 @@ def _observation_dispatch(db_path: str, *, actor: str, spec: agent_tools.ToolSpe
 def _kernel_dispatch(db_path: str, *, turn_id: str, spec: agent_tools.ToolSpec,
                      arguments: dict, permit_file: str, port: int) -> dict:
     """Enqueue and claim one kernel call on the existing governed queue."""
-    from .scheduler import enqueue, run_once
+    from .scheduler import enqueue, persisted_receipt, run_once
 
     tool, kernel_arguments = agent_tools.kernel_tool_arguments(spec, arguments)
     now = int(time.time() * 1000)
@@ -251,9 +251,21 @@ def _kernel_dispatch(db_path: str, *, turn_id: str, spec: agent_tools.ToolSpec,
     if status == "RUNNING":
         return {"job_id": job_id, "status": "IN_FLIGHT", "decision": None,
                 "result": None, "error": "DISPATCH_IN_FLIGHT"}
-    # Another worker completed the job between enqueue and claim.
-    return {"job_id": job_id, "status": status, "decision": None,
-            "result": None, "error": "DISPATCH_CLAIMED_ELSEWHERE"}
+    # Another worker completed the job between enqueue and targeted claim.
+    # A bare status is not evidence: report a terminal outcome only from the
+    # persisted receipt, verified against this exact call.
+    try:
+        receipt = persisted_receipt(db_path, job_id=job_id)
+    except Exception:
+        receipt = None
+    if receipt is None:
+        return {"job_id": job_id, "status": "UNKNOWN", "decision": None,
+                "result": None, "error": "DISPATCH_RECEIPT_UNVERIFIED"}
+    if receipt["decision"] == "DENY":
+        return {"job_id": job_id, "status": "DENIED", "decision": "DENY",
+                "result": None, "error": "DISPATCH_CLAIMED_ELSEWHERE"}
+    return {"job_id": job_id, "status": "SUCCEEDED", "decision": "ALLOW",
+            "result": receipt["result"], "error": "DISPATCH_CLAIMED_ELSEWHERE"}
 
 
 def run_turn(
