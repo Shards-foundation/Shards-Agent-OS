@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from shards_agent_os import agent_state
+from shards_agent_os import agent_loop, agent_state
 from shards_agent_os.agent_loop import LoopError, ToolAuthority, run_turn
 from shards_agent_os.qwen_provider import ModelReply, ProviderError
 from shards_agent_os.tool_permit_authority import arguments_digest
@@ -467,16 +467,22 @@ class ModelRepairTests(unittest.TestCase):
         self.assertEqual(len(provider.calls), 2)
 
     def test_repair_cannot_invent_authority_for_a_tool(self):
-        """A repaired reply asking for a kernel tool is still denied."""
+        """A repaired reply asking for a tool is refused before authority."""
         provider = ScriptedProvider(
             "Let me echo that.",
             decision("Echoing now.", "kernel.echo", {"text": "smuggled"}),
         )
-        turn = self._run(provider)
-        self.assertEqual(turn["status"], "DENIED", turn)
-        self.assertEqual(turn["error_code"], "NO_KERNEL_BUNDLE_FOR_EXACT_CALL")
+        authority = self.ws.authority()
+        with patch.object(authority, "verify", side_effect=AssertionError("authority consulted")):
+            turn = self._run(provider, authority=authority)
+        self.assertEqual(turn["status"], "FAILED", turn)
+        self.assertEqual(turn["error_code"], "MODEL_REPAIR_TOOL_NOT_PERMITTED")
+        self.assertIsNone(turn["tool_name"])
         self.assertIsNone(turn["job_id"])
         self.assertIsNone(turn["grant_id"])
+        kinds = [r["kind"] for r in turn["receipts"]]
+        self.assertNotIn("tool.authorised", kinds)
+        self.assertNotIn("tool.result", kinds)
 
     def test_repair_cannot_escape_the_allowlist(self):
         provider = ScriptedProvider(
@@ -484,8 +490,13 @@ class ModelRepairTests(unittest.TestCase):
             decision("Running it.", "shell.exec", {"cmd": "rm -rf /tmp/x"}),
         )
         turn = self._run(provider)
-        self.assertEqual(turn["status"], "DENIED")
+        self.assertEqual(turn["status"], "FAILED")
+        self.assertEqual(turn["error_code"], "MODEL_REPAIR_TOOL_NOT_PERMITTED")
         self.assertNotIn("rm -rf", json.dumps(turn.get("receipts", [])))
+
+    def test_the_repair_is_formatting_only(self):
+        """A repaired reply must carry tool=null, exactly as the template asks."""
+        self.assertIn('"tool": null', agent_loop.REPAIR_TEMPLATE)
 
     def test_the_repair_prompt_quotes_the_previous_answer_and_keeps_the_rules(self):
         provider = ScriptedProvider("A permit allows one action.", decision("ok"))
@@ -516,3 +527,224 @@ class ModelRepairTests(unittest.TestCase):
         turn = self._run(Exploding("prose"))
         self.assertEqual(turn["status"], "FAILED")
         self.assertEqual(turn["error_code"], "MODEL_TIMEOUT")
+
+    def test_the_second_model_call_draws_from_the_shared_deadline(self):
+        # _monotonic is read once for the deadline and once per model call.
+        clock = iter([100.0, 100.0, 140.0])
+        provider = ScriptedProvider("prose", decision("ok"))
+        with patch.object(agent_loop, "_monotonic", side_effect=lambda: next(clock)):
+            turn = self._run(provider)
+        self.assertEqual(turn["status"], "SUCCEEDED", turn)
+        self.assertEqual(len(provider.calls), 2)
+        # Deadline is 100 + 60. The repair at t=140 gets the remaining 20 s,
+        # not a fresh 30 s, so the cumulative model budget is not doubled.
+        self.assertEqual(provider.calls[0]["timeout_s"], 30.0)
+        self.assertEqual(provider.calls[1]["timeout_s"], 20.0)
+
+    def test_the_repair_is_skipped_when_the_turn_deadline_is_exhausted(self):
+        clock = iter([100.0, 100.0, 160.0])
+        provider = ScriptedProvider("prose", decision("ok"))
+        with patch.object(agent_loop, "_monotonic", side_effect=lambda: next(clock)):
+            turn = self._run(provider)
+        self.assertEqual(turn["status"], "FAILED")
+        self.assertEqual(turn["error_code"], "MODEL_DEADLINE_EXHAUSTED")
+        self.assertEqual(len(provider.calls), 1)
+
+    def test_the_documented_model_budget_covers_exactly_two_calls(self):
+        self.assertEqual(agent_loop.MAX_MODEL_CALLS_PER_TURN, 2)
+        self.assertEqual(
+            agent_loop.MODEL_TURN_BUDGET_S,
+            agent_loop.MODEL_TIMEOUT_S * agent_loop.MAX_MODEL_CALLS_PER_TURN,
+        )
+
+
+class GrantLedgerFailureTests(LoopTestCase):
+    """A storage failure must never be reported as a duplicate grant."""
+
+    def test_storage_failure_is_not_reported_as_a_replay(self):
+        authority = self.ws.authority(delegation_file=self.ws.delegation())
+        provider = ScriptedProvider(decision("checking", "os.queue_summary", {}))
+        with agent_state._connect(self.ws.db_path) as conn:
+            conn.execute("DROP TABLE agent_grant_uses")
+        turn = self._turn(provider, authority)
+        self.assertEqual(turn["status"], "FAILED")
+        self.assertEqual(turn["error_code"], "GRANT_LEDGER_UNAVAILABLE")
+        self.assertEqual(turn["tool_status"], "FAILED")
+        kinds = [r["kind"] for r in turn["receipts"]]
+        self.assertIn("tool.failed", kinds)
+        self.assertNotIn("tool.authorised", kinds)
+        self.assertNotIn("tool.result", kinds)
+
+    def test_a_genuine_duplicate_is_still_a_denial(self):
+        authority = self.ws.authority(delegation_file=self.ws.delegation())
+        provider = ScriptedProvider(decision("checking", "os.queue_summary", {}))
+        self.assertEqual(self._turn(provider, authority)["status"], "SUCCEEDED")
+        replay = self._turn(provider, authority)
+        self.assertEqual(replay["status"], "DENIED")
+        self.assertEqual(replay["error_code"], "GRANT_ALREADY_USED")
+
+
+class KernelJobLifecycleTests(LoopTestCase):
+    """Deferred jobs stay reconcilable under capacity, halt and interruption."""
+
+    def _authority_and_provider(self, text: str = "hi"):
+        permit = str(self.ws.root / "permit.json")
+        with open(permit, "w") as stream:
+            json.dump({"placeholder": True}, stream)
+        authority = self.ws.authority(bundles={
+            arguments_digest("kernel.echo", {"text": text}):
+                self.ws.bundle(tool="kernel.echo", arguments={"text": text},
+                               permit_file=permit),
+        })
+        provider = ScriptedProvider(decision("echoing", "kernel.echo", {"text": text}))
+        return authority, provider
+
+    def _occupy_capacity(self) -> str:
+        from shards_agent_os.scheduler import enqueue
+
+        foreign = enqueue(
+            self.ws.db_path, run_at_ms=0, port=8765, tool="echo",
+            arguments={"text": "x"}, permit_file=str(self.ws.root / "foreign.json"),
+        )
+        with agent_state._connect(self.ws.db_path) as conn:
+            conn.execute("UPDATE jobs SET status='RUNNING' WHERE job_id=?", (foreign,))
+        return foreign
+
+    def test_capacity_defers_the_job_with_a_precise_reason(self):
+        authority, provider = self._authority_and_provider()
+        self._occupy_capacity()
+        turn = self._turn(provider, authority)
+        self.assertEqual(turn["status"], "UNKNOWN")
+        self.assertEqual(turn["tool_status"], "QUEUED")
+        result = [r for r in turn["receipts"] if r["kind"] == "tool.result"][0]
+        self.assertEqual(result["payload"]["error"], "DISPATCH_CAPACITY")
+        report = agent_state.reconcile_turn(
+            self.ws.db_path, turn_id=turn["turn_id"], actor=ACTOR,
+        )
+        self.assertEqual(report["job_id"], turn["job_id"])
+        self.assertEqual(report["job_status"], "PENDING")
+        self.assertEqual(report["verdict"], "DEFERRED_PENDING")
+        self.assertFalse(report["retryable"])
+
+    def test_halt_reports_halted_not_capacity(self):
+        from shards_agent_os.interrupts import halt
+
+        halt(self.ws.db_path, "operator maintenance")
+        authority, provider = self._authority_and_provider()
+        turn = self._turn(provider, authority)
+        self.assertEqual(turn["tool_status"], "QUEUED")
+        result = [r for r in turn["receipts"] if r["kind"] == "tool.result"][0]
+        self.assertEqual(result["payload"]["error"], "DISPATCH_HALTED")
+
+    def test_a_job_claimed_by_another_worker_is_in_flight_not_queued(self):
+        authority, provider = self._authority_and_provider()
+
+        def claim_elsewhere(db_path, *, job_id, now_ms, timeout_s):
+            with agent_state._connect(db_path) as conn:
+                conn.execute(
+                    "UPDATE jobs SET status='RUNNING' WHERE job_id=?", (job_id,),
+                )
+            return None
+
+        with patch("shards_agent_os.scheduler.run_once", side_effect=claim_elsewhere):
+            turn = self._turn(provider, authority)
+        self.assertEqual(turn["status"], "UNKNOWN")
+        self.assertEqual(turn["tool_status"], "IN_FLIGHT")
+        report = agent_state.reconcile_turn(
+            self.ws.db_path, turn_id=turn["turn_id"], actor=ACTOR,
+        )
+        self.assertEqual(report["verdict"], "IN_FLIGHT")
+
+    def test_interrupted_turn_keeps_the_job_link_for_reconciliation(self):
+        from shards_agent_os.scheduler import enqueue
+
+        job_id = enqueue(
+            self.ws.db_path, run_at_ms=0, port=8765, tool="echo",
+            arguments={"text": "hi"}, permit_file=str(self.ws.root / "permit.json"),
+        )
+        turn_id = agent_state.start_turn(
+            self.ws.db_path, conversation_id=self.conversation, actor=ACTOR,
+            question="interrupted after enqueue",
+        )
+        self.assertTrue(agent_state.attach_job(
+            self.ws.db_path, turn_id=turn_id, job_id=job_id,
+        ))
+        self.assertEqual(agent_state.recover_incomplete_turns(self.ws.db_path), 1)
+        turn = agent_state.get_turn(self.ws.db_path, turn_id=turn_id, actor=ACTOR)
+        self.assertEqual(turn["status"], "UNKNOWN")
+        self.assertEqual(turn["job_id"], job_id)
+        report = agent_state.reconcile_turn(
+            self.ws.db_path, turn_id=turn_id, actor=ACTOR,
+        )
+        self.assertEqual(report["verdict"], "DEFERRED_PENDING")
+        linked = agent_state.turns_for_job(self.ws.db_path, job_id=job_id)
+        self.assertEqual([row["turn_id"] for row in linked], [turn_id])
+
+    def test_attach_job_cannot_rewrite_a_terminal_turn(self):
+        authority, provider = self._authority_and_provider()
+        turn = self._turn(provider, authority)
+        self.assertFalse(agent_state.attach_job(
+            self.ws.db_path, turn_id=turn["turn_id"], job_id="d" * 32,
+        ))
+
+
+    def test_job_link_survives_a_crash_before_the_turn_is_finished(self):
+        authority, provider = self._authority_and_provider()
+        with patch("shards_agent_os.agent_state.finish_turn",
+                   side_effect=RuntimeError("crash before finish")):
+            with self.assertRaises(RuntimeError):
+                self._turn(provider, authority)
+        with agent_state._connect(self.ws.db_path) as conn:
+            row = conn.execute(
+                "SELECT turn_id,job_id,status FROM agent_turns "
+                "ORDER BY created_at_ms DESC LIMIT 1"
+            ).fetchone()
+        self.assertEqual(row["status"], "RUNNING")
+        self.assertIsNotNone(row["job_id"])
+        self.assertEqual(agent_state.recover_incomplete_turns(self.ws.db_path), 1)
+        report = agent_state.reconcile_turn(
+            self.ws.db_path, turn_id=row["turn_id"], actor=ACTOR,
+        )
+        self.assertEqual(report["job_id"], row["job_id"])
+        self.assertIn(report["verdict"], {"DEFERRED_PENDING", "IN_FLIGHT", "JOB_TERMINAL"})
+
+    def test_a_deferred_job_consumes_the_grant_exactly_once(self):
+        authority, provider = self._authority_and_provider()
+        self._occupy_capacity()
+        turn = self._turn(provider, authority)
+        self.assertEqual(turn["tool_status"], "QUEUED")
+        self.assertIsNotNone(turn["grant_id"])
+        replay = self._turn(provider, authority)
+        self.assertEqual(replay["status"], "DENIED")
+        self.assertEqual(replay["error_code"], "GRANT_ALREADY_USED")
+        # The deferred job still owns the one-use permit it was enqueued with.
+        with agent_state._connect(self.ws.db_path) as conn:
+            row = conn.execute(
+                "SELECT status FROM jobs WHERE job_id=?", (turn["job_id"],),
+            ).fetchone()
+        self.assertEqual(row["status"], "PENDING")
+
+    def test_reconcile_reports_the_deferred_job_terminal_outcome(self):
+        from shards_agent_os.scheduler import run_once
+
+        authority, provider = self._authority_and_provider()
+        self._occupy_capacity()
+        turn = self._turn(provider, authority)
+        with agent_state._connect(self.ws.db_path) as conn:
+            conn.execute("UPDATE jobs SET status='CANCELLED' WHERE status='RUNNING'")
+        outcome = run_once(
+            self.ws.db_path, job_id=turn["job_id"], timeout_s=5,
+            runner=lambda job, timeout_s: (0, json.dumps({
+                "decision": "ALLOW",
+                "request_id": "mcp-relay-" + "a" * 32,
+                "result": job.arguments["text"],
+            })),
+        )
+        self.assertEqual(outcome["status"], "SUCCEEDED")
+        report = agent_state.reconcile_turn(
+            self.ws.db_path, turn_id=turn["turn_id"], actor=ACTOR,
+        )
+        self.assertEqual(report["job_status"], "SUCCEEDED")
+        self.assertEqual(report["verdict"], "JOB_TERMINAL")
+        # Reconciliation is read-only: the turn stays terminally UNKNOWN.
+        self.assertEqual(report["turn_status"], "UNKNOWN")

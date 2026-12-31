@@ -15,7 +15,8 @@ Design constraints, all deliberate:
 * **Loopback bind plus Host allowlist.** Reads and writes are both gated, so a
   DNS-rebinding page cannot drive the API.
 * **Per-actor budget, bounded input, bounded timeout.** One question per
-  request, capped length, capped provider timeout, capped model calls per turn.
+  request, capped length, one provider deadline shared by the answer and its
+  optional repair, and at most two model calls per turn.
 """
 from __future__ import annotations
 

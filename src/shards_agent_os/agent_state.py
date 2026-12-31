@@ -45,6 +45,11 @@ def _connect(db_path: str):
             "CREATE INDEX IF NOT EXISTS idx_agent_turns_actor "
             "ON agent_turns(actor, created_at_ms)"
         )
+        # Reverse lookup: a durable kernel job must be traceable to the turn
+        # that enqueued it, including after an interrupted process.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agent_turns_job ON agent_turns(job_id)"
+        )
         conn.execute("""CREATE TABLE IF NOT EXISTS agent_receipts (
             receipt_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL,
             actor TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL,
@@ -147,6 +152,82 @@ def finish_turn(
              tool_status, grant_id, job_id, error_code, _now_ms(), turn_id),
         ).rowcount
     return changed == 1
+
+
+def attach_job(db_path: str, *, turn_id: str, job_id: str) -> bool:
+    """Link a durable job to its RUNNING turn before the job is dispatched.
+
+    The link is written as soon as the job exists, so a crash between enqueue
+    and completion still leaves a turn that can be reconciled to the job.
+    A terminal turn is never rewritten here.
+    """
+    _require_hex32(turn_id, "turn ID")
+    _require_hex32(job_id, "job ID")
+    with _connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        changed = conn.execute(
+            "UPDATE agent_turns SET job_id=? WHERE turn_id=? AND status='RUNNING'",
+            (job_id, turn_id),
+        ).rowcount
+    return changed == 1
+
+
+def turns_for_job(db_path: str, *, job_id: str, limit: int = 20) -> list[dict]:
+    """Return the turns that enqueued one durable job, newest first."""
+    _require_hex32(job_id, "job ID")
+    if type(limit) is not int or not 1 <= limit <= 200:
+        raise ValueError("Invalid limit")
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT turn_id,actor,status,tool_name,tool_status,error_code,"
+            "created_at_ms,finished_at_ms FROM agent_turns WHERE job_id=? "
+            "ORDER BY created_at_ms DESC, turn_id DESC LIMIT ?",
+            (job_id, limit),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def reconcile_turn(db_path: str, *, turn_id: str, actor: str) -> dict[str, Any]:
+    """Read-only reconciliation of one turn with its linked durable job.
+
+    This never mutates the turn, never requeues the job and never retries an
+    ambiguous dispatch. It only reports the durable facts an operator needs
+    after a deferred, halted or interrupted turn.
+    """
+    turn = get_turn(db_path, turn_id=turn_id, actor=actor)
+    job_id = turn.get("job_id")
+    report: dict[str, Any] = {
+        "turn_id": turn_id,
+        "turn_status": turn["status"],
+        "job_id": job_id,
+        "job_status": None,
+        "verdict": "NO_LINKED_JOB",
+        "retryable": False,
+    }
+    if not job_id:
+        return report
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT status,created_at_ms,started_at_ms,finished_at_ms "
+            "FROM jobs WHERE job_id=?",
+            (job_id,),
+        ).fetchone()
+    if row is None:
+        report["verdict"] = "JOB_MISSING"
+        return report
+    report.update({
+        "job_status": row["status"],
+        "job_created_at_ms": row["created_at_ms"],
+        "job_started_at_ms": row["started_at_ms"],
+        "job_finished_at_ms": row["finished_at_ms"],
+    })
+    if row["status"] == "PENDING":
+        report["verdict"] = "DEFERRED_PENDING"
+    elif row["status"] == "RUNNING":
+        report["verdict"] = "IN_FLIGHT"
+    else:
+        report["verdict"] = "JOB_TERMINAL"
+    return report
 
 
 def add_receipt(db_path: str, *, turn_id: str, actor: str, kind: str, payload: dict) -> str:

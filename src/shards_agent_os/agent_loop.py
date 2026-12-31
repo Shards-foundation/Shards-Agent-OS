@@ -3,8 +3,11 @@
 The sequence for one user turn is fixed and has no branches that skip a check:
 
 1. Persist a ``RUNNING`` turn (crash evidence exists before any work).
-2. Call the configured Qwen provider once. A provider failure ends the turn.
-3. Parse the reply strictly. Malformed output ends the turn.
+2. Call the configured Qwen provider at most twice: the answer, then - only if
+   the answer is not valid protocol JSON - one formatting-only repair. Both
+   calls share one cumulative model deadline. A provider failure ends the turn.
+3. Parse the reply strictly. Malformed output ends the turn. A repaired reply
+   may not introduce a tool request, because repair is formatting-only.
 4. If the model asked for a tool, resolve it against the static allowlist.
 5. Verify the authority's signed artefact for *this* actor and *this* exact
    call, then consume a one-use nonce.
@@ -22,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -38,7 +42,12 @@ from .tool_permit_authority import (
 )
 
 MAX_TOOL_CALLS_PER_TURN = 1
+MAX_MODEL_CALLS_PER_TURN = 2   # the answer plus at most one formatting repair
 MODEL_TIMEOUT_S = 30.0
+# Both model calls draw from one cumulative deadline. A per-call timeout alone
+# would silently double the documented budget when the repair path runs.
+MODEL_TURN_BUDGET_S = MODEL_TIMEOUT_S * MAX_MODEL_CALLS_PER_TURN
+MIN_MODEL_TIMEOUT_S = 1.0      # the provider refuses a shorter timeout
 TOOL_TIMEOUT_S = 30.0
 SYSTEM_PROMPT = f"""You are the Shards Agent OS assistant for a signed-in owner.
 Answer the owner's question plainly and briefly.
@@ -76,6 +85,22 @@ class LoopError(RuntimeError):
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
+
+
+class GrantLedgerError(RuntimeError):
+    """The one-use grant ledger could not be read or written.
+
+    This is a storage failure, not evidence that the grant was already used.
+    Callers must fail closed without dispatching the tool.
+    """
+
+    def __init__(self, code: str = "GRANT_LEDGER_UNAVAILABLE"):
+        super().__init__(code)
+        self.code = code
+
+
+def _monotonic() -> float:
+    return time.monotonic()
 
 
 @dataclass
@@ -117,17 +142,40 @@ class ToolAuthority:
 
 
 def _nonce_consume(db_path: str, *, grant_id: str, turn_id: str) -> bool:
-    """Consume a one-use grant. Returns False if already used."""
-    with agent_state._connect(db_path) as conn:  # noqa: SLF001 - same package
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            conn.execute(
-                "INSERT INTO agent_grant_uses (grant_id,turn_id,used_at_ms) VALUES (?,?,?)",
-                (grant_id, turn_id, int(time.time() * 1000)),
-            )
-        except Exception:
-            return False
+    """Consume a one-use grant.
+
+    Returns ``False`` only for a genuine duplicate (the ledger's unique key
+    refused a second row). Any other failure means single-use could not be
+    proven, so it raises :class:`GrantLedgerError` instead of masquerading as
+    a replay.
+    """
+    try:
+        with agent_state._connect(db_path) as conn:  # noqa: SLF001 - same package
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "INSERT INTO agent_grant_uses (grant_id,turn_id,used_at_ms) VALUES (?,?,?)",
+                    (grant_id, turn_id, int(time.time() * 1000)),
+                )
+            except sqlite3.IntegrityError:
+                return False
+    except Exception:
+        raise GrantLedgerError() from None
     return True
+
+
+def _job_state(db_path: str, job_id: str) -> tuple[str | None, bool]:
+    """Return the durable job status and the halt latch without mutating either."""
+    with agent_state._connect(db_path) as conn:  # noqa: SLF001 - same package
+        row = conn.execute(
+            "SELECT status FROM jobs WHERE job_id=?", (job_id,)
+        ).fetchone()
+        control = conn.execute(
+            "SELECT halted FROM control WHERE singleton=1"
+        ).fetchone()
+    status = row["status"] if row is not None else None
+    halted = bool(control["halted"]) if control is not None else True
+    return status, halted
 
 
 def _observation_dispatch(db_path: str, *, actor: str, spec: agent_tools.ToolSpec,
@@ -140,8 +188,8 @@ def _observation_dispatch(db_path: str, *, actor: str, spec: agent_tools.ToolSpe
     raise ToolRejected("TOOL_NOT_OBSERVATION")
 
 
-def _kernel_dispatch(db_path: str, *, spec: agent_tools.ToolSpec, arguments: dict,
-                     permit_file: str, port: int) -> dict:
+def _kernel_dispatch(db_path: str, *, turn_id: str, spec: agent_tools.ToolSpec,
+                     arguments: dict, permit_file: str, port: int) -> dict:
     """Enqueue and claim one kernel call on the existing governed queue."""
     from .scheduler import enqueue, run_once
 
@@ -151,6 +199,15 @@ def _kernel_dispatch(db_path: str, *, spec: agent_tools.ToolSpec, arguments: dic
         db_path, run_at_ms=now, port=port, tool=tool,
         arguments=kernel_arguments, permit_file=permit_file, now_ms=now,
     )
+    # Link the durable job to this RUNNING turn before dispatch, so a crash
+    # after the claim still leaves an operator-reconcilable pair.
+    try:
+        agent_state.attach_job(db_path, turn_id=turn_id, job_id=job_id)
+    except Exception:
+        # The job is durable and its id is still recorded by finish_turn.
+        # Never dispatch an action whose turn link could not be persisted.
+        return {"job_id": job_id, "status": "UNKNOWN", "decision": None,
+                "result": None, "error": "TURN_JOB_LINK_FAILED"}
     try:
         outcome = run_once(db_path, job_id=job_id, now_ms=now, timeout_s=TOOL_TIMEOUT_S)
     except Exception:
@@ -158,18 +215,30 @@ def _kernel_dispatch(db_path: str, *, spec: agent_tools.ToolSpec, arguments: dic
         # preserved so an operator can reconcile it; it is never retried here.
         return {"job_id": job_id, "status": "UNKNOWN", "decision": None,
                 "result": None, "error": "DISPATCH_OUTCOME_UNKNOWN"}
-    if outcome is None:
-        # The queue refused the claim (halt latch or occupied capacity). The job
-        # stays PENDING and is deliberately not retried from the request path.
+    if outcome is not None:
+        return {
+            "job_id": outcome["job_id"],
+            "status": outcome["status"],
+            "decision": outcome["receipt"].get("decision"),
+            "result": outcome["receipt"].get("result"),
+            "error": outcome["receipt"].get("error"),
+        }
+    # The claim was refused, or another worker won the race. Report the job's
+    # real durable state rather than guessing that it is still queued.
+    status, halted = _job_state(db_path, job_id)
+    if status is None:
+        return {"job_id": job_id, "status": "UNKNOWN", "decision": None,
+                "result": None, "error": "DISPATCH_JOB_MISSING"}
+    if status == "PENDING":
+        reason = "DISPATCH_HALTED" if halted else "DISPATCH_CAPACITY"
         return {"job_id": job_id, "status": "QUEUED", "decision": None,
-                "result": None, "error": "DISPATCH_NOT_CLAIMED"}
-    return {
-        "job_id": outcome["job_id"],
-        "status": outcome["status"],
-        "decision": outcome["receipt"].get("decision"),
-        "result": outcome["receipt"].get("result"),
-        "error": outcome["receipt"].get("error"),
-    }
+                "result": None, "error": reason}
+    if status == "RUNNING":
+        return {"job_id": job_id, "status": "IN_FLIGHT", "decision": None,
+                "result": None, "error": "DISPATCH_IN_FLIGHT"}
+    # Another worker completed the job between enqueue and claim.
+    return {"job_id": job_id, "status": status, "decision": None,
+            "result": None, "error": "DISPATCH_CLAIMED_ELSEWHERE"}
 
 
 def run_turn(
@@ -195,9 +264,29 @@ def run_turn(
         )
         return agent_state.get_turn(db_path, turn_id=turn_id, actor=actor)
 
+    # One cumulative deadline covers the answer and its optional repair, so the
+    # documented per-turn model budget cannot be doubled by a per-call reset.
+    model_deadline = (
+        _monotonic() + max(model_timeout_s, MIN_MODEL_TIMEOUT_S) * MAX_MODEL_CALLS_PER_TURN
+    )
+    model_calls = 0
+
+    def _model_timeout() -> float | None:
+        nonlocal model_calls
+        if model_calls >= MAX_MODEL_CALLS_PER_TURN:
+            return None
+        remaining = model_deadline - _monotonic()
+        if remaining < MIN_MODEL_TIMEOUT_S:
+            return None
+        model_calls += 1
+        return min(model_timeout_s, remaining)
+
+    timeout_s = _model_timeout()
+    if timeout_s is None:
+        return _fail("MODEL_CALL_BUDGET_EXHAUSTED")
     try:
         model_reply: ModelReply = provider.complete(
-            system=SYSTEM_PROMPT, user=question, timeout_s=model_timeout_s,
+            system=SYSTEM_PROMPT, user=question, timeout_s=timeout_s,
         )
     except ProviderError as exc:
         return _fail(f"MODEL_{exc.code}")
@@ -220,11 +309,14 @@ def run_turn(
             db_path, turn_id=turn_id, actor=actor, kind="model.repair_requested",
             payload={"code": first_error.code},
         )
+        timeout_s = _model_timeout()
+        if timeout_s is None:
+            return _fail("MODEL_DEADLINE_EXHAUSTED")
         try:
             repaired = provider.complete(
                 system=SYSTEM_PROMPT,
                 user=REPAIR_TEMPLATE.format(previous=model_reply.text[:2000]),
-                timeout_s=model_timeout_s,
+                timeout_s=timeout_s,
             )
         except ProviderError as exc:
             return _fail(f"MODEL_{exc.code}")
@@ -247,6 +339,21 @@ def run_turn(
                 db_path, turn_id=turn_id, status="FAILED",
                 provider=model_reply.provider, model=model_reply.model,
                 model_latency_ms=model_reply.latency_ms, error_code=exc.code,
+            )
+            return agent_state.get_turn(db_path, turn_id=turn_id, actor=actor)
+        if decision.tool_name is not None:
+            # Repair is formatting-only. A repaired reply that introduces a
+            # tool request is refused before the allowlist or authority is
+            # consulted, so repair never becomes a second chance to act.
+            agent_state.add_receipt(
+                db_path, turn_id=turn_id, actor=actor, kind="model.rejected",
+                payload={"code": "MODEL_REPAIR_TOOL_NOT_PERMITTED"},
+            )
+            agent_state.finish_turn(
+                db_path, turn_id=turn_id, status="FAILED",
+                provider=model_reply.provider, model=model_reply.model,
+                model_latency_ms=model_reply.latency_ms,
+                error_code="MODEL_REPAIR_TOOL_NOT_PERMITTED",
             )
             return agent_state.get_turn(db_path, turn_id=turn_id, actor=actor)
 
@@ -290,7 +397,24 @@ def run_turn(
         )
         return agent_state.get_turn(db_path, turn_id=turn_id, actor=actor)
 
-    if not _nonce_consume(db_path, grant_id=grant["id"], turn_id=turn_id):
+    try:
+        consumed = _nonce_consume(db_path, grant_id=grant["id"], turn_id=turn_id)
+    except GrantLedgerError as exc:
+        # Single-use could not be proven. This is not a replay and must not be
+        # reported as one; nothing is dispatched.
+        agent_state.add_receipt(
+            db_path, turn_id=turn_id, actor=actor, kind="tool.failed",
+            payload={"tool": spec.name, "code": exc.code, "grant_id": grant["id"]},
+        )
+        agent_state.finish_turn(
+            db_path, turn_id=turn_id, status="FAILED", provider=model_reply.provider,
+            model=model_reply.model, model_latency_ms=model_reply.latency_ms,
+            reply=decision.reply, tool_name=spec.name, tool_status="FAILED",
+            grant_id=grant["id"], error_code=exc.code,
+        )
+        return agent_state.get_turn(db_path, turn_id=turn_id, actor=actor)
+
+    if not consumed:
         agent_state.add_receipt(
             db_path, turn_id=turn_id, actor=actor, kind="tool.denied",
             payload={"tool": spec.name, "code": "GRANT_ALREADY_USED", "grant_id": grant["id"]},
@@ -316,7 +440,7 @@ def run_turn(
             tool_status, job_id, rendered = "SUCCEEDED", None, spec.render(result)
         else:
             result = _kernel_dispatch(
-                db_path, spec=spec, arguments=arguments,
+                db_path, turn_id=turn_id, spec=spec, arguments=arguments,
                 permit_file=grant["permit_file"], port=kernel_port,
             )
             job_id = result["job_id"]

@@ -111,7 +111,7 @@ class ScriptedProvider:
         self.calls: list[dict[str, str]] = []
 
     def complete(self, *, system: str, user: str, timeout_s: float) -> ModelReply:
-        self.calls.append({"system": system, "user": user})
+        self.calls.append({"system": system, "user": user, "timeout_s": timeout_s})
         text = self._replies[min(len(self.calls) - 1, len(self._replies) - 1)]
         return ModelReply(text=text, provider=self.name, model=self.model, latency_ms=3)
 
