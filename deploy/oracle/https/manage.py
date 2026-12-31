@@ -29,8 +29,49 @@ def need(condition, reason):
         raise ValueError(reason)
 
 
-def output(*args, data=None):
-    return subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
+def _ss(*args):
+    return subprocess.run(
+        ["ss", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+    ).stdout
+
+
+def _openssl(*args):
+    return subprocess.run(
+        ["openssl", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+    ).stdout
+
+
+def _systemctl(*args):
+    return subprocess.run(
+        ["systemctl", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+    ).stdout
+
+
+def _journalctl(*args):
+    return subprocess.run(
+        ["journalctl", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+    ).stdout
+
+
+def _systemd_analyze(*args):
+    return subprocess.run(
+        ["systemd-analyze", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+    ).stdout
+
+
+def _cloudflared_version(proc):
+    real = Path(os.readlink(proc / "exe")).resolve()
+    parent = real.parent.stat()
+    need(real.name == "cloudflared" and (real.parent / "cloudflared").resolve() == real,
+         "Unexpected connector executable")
+    need(stat.S_ISDIR(parent.st_mode) and not parent.st_mode & 0o022,
+         "Connector directory is writable")
+    # Static command line; PATH is pinned to the validated binary's directory.
+    env = {**os.environ, "PATH": str(real.parent)}
+    return subprocess.run(
+        ["cloudflared", "--version"], env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+    ).stdout
 
 
 def regular(path, mode):
@@ -73,7 +114,7 @@ def owned_unit():
 
 
 def listeners(port):
-    return output("ss", "-H", "-ltnp", "sport", "=", f":{port}").decode().splitlines()
+    return _ss("-H", "-ltnp", "sport", "=", f":{port}").decode().splitlines()
 
 
 def check_tunnel():
@@ -88,14 +129,16 @@ def check_tunnel():
     binary = (proc / "exe").stat()
     need(stat.S_ISREG(binary.st_mode) and binary.st_uid == 0 and not binary.st_mode & 0o022,
          "Expected an administrator-owned connector binary")
-    version = re.search(rb"cloudflared version (\d+)\.(\d+)\.(\d+)", output(proc / "exe", "--version"))
+    version = re.search(rb"cloudflared version (\d+)\.(\d+)\.(\d+)", _cloudflared_version(proc))
     need(version and tuple(map(int, version.groups())) >= (2025, 7, 0), "Workers VPC needs cloudflared >= 2025.7.0")
     invocation = props.get("InvocationID", "")
     need(re.fullmatch("[0-9a-f]{32}", invocation), "Tunnel invocation unavailable")
     # Never emit the journal or argv. The latest registration per connection
     # index in this invocation provides transport evidence without its token.
-    journal = output("journalctl", "-b", "--no-pager", "-o", "cat", "-n", "128",
-                     "--grep=Registered tunnel connection", "_SYSTEMD_INVOCATION_ID=" + invocation)
+    journal = _journalctl(
+        "-b", "--no-pager", "-o", "cat", "-n", "128",
+        "--grep=Registered tunnel connection", "_SYSTEMD_INVOCATION_ID=" + invocation,
+    )
     transports = {}
     for line in journal.splitlines():
         index = re.search(rb'\bconnIndex"?[=:]"?(\d+)', line)
@@ -127,7 +170,7 @@ def preflight():
         meta = ETC.lstat()
         need(stat.S_ISDIR(meta.st_mode) and meta.st_uid == 0 and stat.S_IMODE(meta.st_mode) == 0o755,
              "Unexpected TLS configuration directory")
-    der = output("openssl", "x509", "-in", ROOT_CA, "-outform", "DER")
+    der = _openssl("x509", "-in", ROOT_CA, "-outform", "DER")
     need(hashlib.sha256(der).hexdigest() == ROOT_DIGEST, "Unexpected Origin ECC CA pin")
     print("Preflight passed. Application ports closed. apache2-bin " +
           ("present." if Path("/usr/sbin/apache2").exists() else "required before install."))
@@ -143,32 +186,36 @@ def make_csr():
         need(not any(ETC.iterdir()), "TLS directory already contains files but has no key")
         # OpenSSL writes the private key directly to a private file on Oracle.
         with tempfile.NamedTemporaryFile(dir=ETC) as tmp:
-            output("openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", tmp.name)
+            _openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", tmp.name)
             os.fsync(tmp.fileno())
             os.link(tmp.name, key)
     regular(key, 0o600)
     if not os.path.lexists(csr):
-        publish(csr, output("openssl", "req", "-new", "-sha256", "-key", key, "-subj", "/CN=" + NAME,
-                            "-addext", "subjectAltName=DNS:" + NAME), 0o644)
+        publish(csr, _openssl(
+            "req", "-new", "-sha256", "-key", key, "-subj", "/CN=" + NAME,
+            "-addext", "subjectAltName=DNS:" + NAME,
+        ), 0o644)
     regular(csr, 0o644)
-    output("openssl", "req", "-in", csr, "-noout", "-verify")
-    description = output("openssl", "req", "-in", csr, "-text", "-noout").decode()
+    _openssl("req", "-in", csr, "-noout", "-verify")
+    description = _openssl("req", "-in", csr, "-text", "-noout").decode()
     need(re.search(r"X509v3 Subject Alternative Name:\s*\n\s*DNS:" + re.escape(NAME) + r"\s*\n", description),
          "CSR has an unexpected SAN")
-    need(output("openssl", "req", "-in", csr, "-pubkey", "-noout") == output("openssl", "pkey", "-in", key, "-pubout"),
+    need(_openssl("req", "-in", csr, "-pubkey", "-noout") == _openssl("pkey", "-in", key, "-pubout"),
          "CSR and host key differ")
     # Serialize just the validated public CSR, even if an input file has trailing data.
-    print(output("openssl", "req", "-in", csr, "-outform", "PEM").decode().strip())
+    print(_openssl("req", "-in", csr, "-outform", "PEM").decode().strip())
 
 
 def validate_cert(path):
     regular(ETC / "tls.key", 0o600)
-    output("openssl", "verify", "-no-CApath", "-no-CAstore", "-CAfile", ROOT_CA,
-           "-purpose", "sslserver", "-verify_hostname", NAME, path)
-    san = output("openssl", "x509", "-in", path, "-noout", "-ext", "subjectAltName").decode().splitlines()
+    _openssl(
+        "verify", "-no-CApath", "-no-CAstore", "-CAfile", ROOT_CA,
+        "-purpose", "sslserver", "-verify_hostname", NAME, path,
+    )
+    san = _openssl("x509", "-in", path, "-noout", "-ext", "subjectAltName").decode().splitlines()
     need(len(san) == 2 and san[1].strip() == "DNS:" + NAME, "Certificate requires exactly the private DNS SAN")
-    need(output("openssl", "x509", "-in", path, "-pubkey", "-noout") ==
-         output("openssl", "pkey", "-in", ETC / "tls.key", "-pubout"), "Certificate does not match Oracle key")
+    need(_openssl("x509", "-in", path, "-pubkey", "-noout") ==
+         _openssl("pkey", "-in", ETC / "tls.key", "-pubout"), "Certificate does not match Oracle key")
 
 
 def import_leaf():
@@ -220,13 +267,13 @@ def install(previous):
     import_leaf()
     publish(ETC / "httpd.conf", (SRC / "httpd.conf").read_bytes(), 0o644)
     publish(UNIT_FILE, (SRC / UNIT).read_bytes(), 0o644)
-    output("systemd-analyze", "verify", UNIT_FILE)
-    output("systemctl", "daemon-reload")
+    _systemd_analyze("verify", UNIT_FILE)
+    _systemctl("daemon-reload")
     owned_unit()
     started = previous.get("ActiveState") != "active"
     try:
         if started:
-            output("systemctl", "start", UNIT)
+            _systemctl("start", UNIT)
         for attempt in range(30):
             try:
                 verify()
@@ -236,19 +283,19 @@ def install(previous):
                     raise
                 time.sleep(0.1)
         preflight()
-        output("systemctl", "enable", UNIT)
+        _systemctl("enable", UNIT)
     except BaseException:
         if started:
-            output("systemctl", "stop", UNIT)
+            _systemctl("stop", UNIT)
         raise
 
 
 def rollback():
     owned_unit()
     if os.path.lexists(UNIT_FILE):
-        output("systemctl", "disable", "--now", UNIT)
+        _systemctl("disable", "--now", UNIT)
         UNIT_FILE.unlink()
-        output("systemctl", "daemon-reload")
+        _systemctl("daemon-reload")
     print("Dedicated unit removed. TLS materials retained for reinstall.")
 
 

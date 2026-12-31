@@ -12,12 +12,29 @@ from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
 
 
-def output(*args):
+def _text(result):
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _systemctl(*args):
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=8)
+        return _text(subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=8))
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _ss(*args):
+    try:
+        return _text(subprocess.run(["ss", *args], capture_output=True, text=True, timeout=8))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _findmnt(*args):
+    try:
+        return _text(subprocess.run(["findmnt", *args], capture_output=True, text=True, timeout=8))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
 
 
 def present(path):
@@ -59,11 +76,13 @@ def main():
             mem[key] = int(value.split()[0]) // 1024
     units = {}
     for name in ("shards-github-monitor", "shards-stage-kernel", "shards-stage-origin"):
-        units[name] = output("systemctl", "show", f"{name}.service",
-                             "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState")
-    runners = output("systemctl", "list-units", "--type=service", "--state=active",
-                     "--no-legend", "--plain", "actions.runner.*")
-    listeners = output("ss", "-H", "-ltn")
+        units[name] = _systemctl(
+            "show", f"{name}.service", "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState",
+        )
+    runners = _systemctl(
+        "list-units", "--type=service", "--state=active", "--no-legend", "--plain", "actions.runner.*",
+    )
+    listeners = _ss("-H", "-ltn")
     ports = {}
     for port in (8765, 12000, 18765, 12026):
         if listeners is None:
@@ -84,7 +103,7 @@ def main():
         "os": platform.freedesktop_os_release().get("PRETTY_NAME"), "arch": platform.machine(),
         "linux_release": platform.release(), "logical_cpus": os.cpu_count(), "memory_mib": mem,
         "var_lib_free_gib": round(shutil.disk_usage("/var/lib").free / 2**30, 1),
-        "var_lib_fstype": output("findmnt", "-n", "-o", "FSTYPE", "-T", "/var/lib"),
+        "var_lib_fstype": _findmnt("-n", "-o", "FSTYPE", "-T", "/var/lib"),
         "active_runner_units": None if runners is None else len(runners.splitlines()),
         "units": units, "tcp_listeners": ports, "historical_pilot_db_present": present(args.pilot_db) if args.pilot_db else None,
         "staging_kernel_version": kernel_version,

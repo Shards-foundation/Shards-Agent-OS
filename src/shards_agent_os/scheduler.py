@@ -267,11 +267,17 @@ def run_once(
         if running >= max_running:
             conn.commit()
             return None
-        due = "SELECT * FROM jobs WHERE status='PENDING' AND run_at_ms <= ?"
         if job_id is None:
-            row = conn.execute(due + " ORDER BY run_at_ms, job_id LIMIT 1", (now,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE status='PENDING' AND run_at_ms <= ? "
+                "ORDER BY run_at_ms, job_id LIMIT 1",
+                (now,),
+            ).fetchone()
         else:
-            row = conn.execute(due + " AND job_id = ?", (now, job_id)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE status='PENDING' AND run_at_ms <= ? AND job_id = ?",
+                (now, job_id),
+            ).fetchone()
         if row is None:
             conn.commit()
             return None

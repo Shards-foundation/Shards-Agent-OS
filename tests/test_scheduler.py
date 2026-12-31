@@ -74,6 +74,21 @@ class SchedulerTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             list_jobs(self.db)
 
+    def test_targeted_claim_selects_only_the_named_due_job(self):
+        first = self.add(run_at=1)
+        second = self.add(run_at=2)
+        result = run_once(self.db, now_ms=2, job_id=second, runner=lambda job, timeout: (
+            0, json.dumps({"decision": "ALLOW", "request_id": REQUEST_ID, "result": "test"})))
+        self.assertEqual(result["job_id"], second)
+        statuses = {row["job_id"]: row["status"] for row in list_jobs(self.db)}
+        self.assertEqual(statuses[first], "PENDING")
+        self.assertEqual(statuses[second], "SUCCEEDED")
+
+    def test_targeted_claim_ignores_a_job_that_is_not_due(self):
+        job_id = self.add(run_at=100)
+        self.assertIsNone(run_once(self.db, now_ms=99, job_id=job_id))
+        self.assertEqual(list_jobs(self.db)[0]["status"], "PENDING")
+
     def test_crashed_running_job_remains_unreplayable(self):
         self.add()
         conn = sqlite3.connect(self.db)
