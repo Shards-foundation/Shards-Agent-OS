@@ -748,3 +748,31 @@ class KernelJobLifecycleTests(LoopTestCase):
         self.assertEqual(report["verdict"], "JOB_TERMINAL")
         # Reconciliation is read-only: the turn stays terminally UNKNOWN.
         self.assertEqual(report["turn_status"], "UNKNOWN")
+
+    def test_a_terminal_turn_never_enqueues_a_job(self):
+        from shards_agent_os import scheduler
+
+        authority, provider = self._authority_and_provider()
+        with patch.object(agent_state, "attach_job", return_value=False), \
+                patch.object(scheduler, "enqueue",
+                             side_effect=AssertionError("enqueued")):
+            turn = self._turn(provider, authority)
+        self.assertEqual(turn["status"], "UNKNOWN")
+        self.assertIsNone(turn["job_id"])
+        result = [r for r in turn["receipts"] if r["kind"] == "tool.result"][0]
+        self.assertEqual(result["payload"]["error"], "TURN_NOT_RUNNING")
+
+    def test_enqueue_failure_keeps_a_visible_turn_link(self):
+        from shards_agent_os import scheduler
+
+        authority, provider = self._authority_and_provider()
+        with patch.object(scheduler, "enqueue", side_effect=RuntimeError("disk full")):
+            turn = self._turn(provider, authority)
+        self.assertEqual(turn["status"], "UNKNOWN")
+        self.assertIsNotNone(turn["job_id"])
+        result = [r for r in turn["receipts"] if r["kind"] == "tool.result"][0]
+        self.assertEqual(result["payload"]["error"], "DISPATCH_ENQUEUE_FAILED")
+        report = agent_state.reconcile_turn(
+            self.ws.db_path, turn_id=turn["turn_id"], actor=ACTOR,
+        )
+        self.assertEqual(report["verdict"], "JOB_MISSING")

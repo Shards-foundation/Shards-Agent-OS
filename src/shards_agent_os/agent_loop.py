@@ -195,19 +195,28 @@ def _kernel_dispatch(db_path: str, *, turn_id: str, spec: agent_tools.ToolSpec,
 
     tool, kernel_arguments = agent_tools.kernel_tool_arguments(spec, arguments)
     now = int(time.time() * 1000)
-    job_id = enqueue(
-        db_path, run_at_ms=now, port=port, tool=tool,
-        arguments=kernel_arguments, permit_file=permit_file, now_ms=now,
-    )
-    # Link the durable job to this RUNNING turn before dispatch, so a crash
-    # after the claim still leaves an operator-reconcilable pair.
+    job_id = uuid.uuid4().hex
+    # Link the turn before the job exists. A crash after this point leaves a
+    # turn whose job_id is either present or visibly JOB_MISSING, never an
+    # untracked job that could execute without an originating turn.
     try:
-        agent_state.attach_job(db_path, turn_id=turn_id, job_id=job_id)
+        attached = agent_state.attach_job(db_path, turn_id=turn_id, job_id=job_id)
     except Exception:
-        # The job is durable and its id is still recorded by finish_turn.
-        # Never dispatch an action whose turn link could not be persisted.
-        return {"job_id": job_id, "status": "UNKNOWN", "decision": None,
+        return {"job_id": None, "status": "UNKNOWN", "decision": None,
                 "result": None, "error": "TURN_JOB_LINK_FAILED"}
+    if not attached:
+        # The turn is already terminal; enqueuing would create an orphan job.
+        return {"job_id": None, "status": "UNKNOWN", "decision": None,
+                "result": None, "error": "TURN_NOT_RUNNING"}
+    try:
+        enqueue(
+            db_path, run_at_ms=now, port=port, tool=tool,
+            arguments=kernel_arguments, permit_file=permit_file, now_ms=now,
+            job_id=job_id,
+        )
+    except Exception:
+        return {"job_id": job_id, "status": "UNKNOWN", "decision": None,
+                "result": None, "error": "DISPATCH_ENQUEUE_FAILED"}
     try:
         outcome = run_once(db_path, job_id=job_id, now_ms=now, timeout_s=TOOL_TIMEOUT_S)
     except Exception:

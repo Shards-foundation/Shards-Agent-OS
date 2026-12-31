@@ -51,12 +51,16 @@ def _validate_job(tool: str, arguments: dict, port: int, permit_file: str) -> No
 def enqueue(
     db_path: str | os.PathLike[str], *, run_at_ms: int, port: int, tool: str,
     arguments: dict, permit_file: str, now_ms: int | None = None,
+    job_id: str | None = None,
 ) -> str:
     _validate_job(tool, arguments, port, permit_file)
     if type(run_at_ms) is not int or run_at_ms < 0:
         raise ValueError("run_at_ms must be a non-negative integer")
+    if job_id is None:
+        job_id = uuid.uuid4().hex
+    elif type(job_id) is not str or re.fullmatch(r"[0-9a-f]{32}", job_id) is None:
+        raise ValueError("job_id must be 32 lowercase hex characters")
     now = int(time.time() * 1000) if now_ms is None else now_ms
-    job_id = uuid.uuid4().hex
     with _connect(db_path) as conn:
         conn.execute(
             """INSERT INTO jobs (job_id, run_at_ms, port, tool, arguments_json,
